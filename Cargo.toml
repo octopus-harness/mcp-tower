@@ -1,0 +1,21 @@
+[package]
+name = "mcp-tower"
+version = "0.1.0"
+edition = "2021"
+description = "TUI and CLI for managing MCP servers across OpenCode and Antigravity"
+
+[[bin]]
+name = "mcp-tower"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+shlex = "1"
+tempfile = "3"
