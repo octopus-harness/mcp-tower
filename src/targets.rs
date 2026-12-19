@@ -228,12 +228,82 @@ fn parse_string_map(value: Option<&Value>) -> BTreeMap<String, String> {
     out
 }
 
+/// Returns `true` when an OpenCode config nests servers under `mcp.servers.<name>`
+/// instead of directly under `mcp.<name>`.
+fn is_nested_opencode_mcp(scope: Scope, root: &Map<String, Value>) -> bool {
+    if !matches!(scope, Scope::LocalOpencode | Scope::GlobalOpencode) {
+        return false;
+    }
+    let Some(mcp) = root.get("mcp").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(servers) = mcp.get("servers").and_then(Value::as_object) else {
+        return false;
+    };
+    // Guard against a real server legitimately named "servers"
+    from_opencode_entry(&Value::Object(servers.clone())).is_none()
+}
+
+/// Borrow the server-entry map (read-only) for the detected layout.
+fn servers_map(scope: Scope, root: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    let section = root.get(section_key(scope))?.as_object()?;
+    if is_nested_opencode_mcp(scope, root) {
+        section.get("servers")?.as_object()
+    } else {
+        Some(section)
+    }
+}
+
+/// Borrow (without creating) the server-entry map mutably for the detected layout.
+fn servers_map_mut(scope: Scope, root: &mut Map<String, Value>) -> Option<&mut Map<String, Value>> {
+    let nested = is_nested_opencode_mcp(scope, root);
+    let section = root.get_mut(section_key(scope))?.as_object_mut()?;
+    if nested {
+        section.get_mut("servers")?.as_object_mut()
+    } else {
+        Some(section)
+    }
+}
+
+/// Borrow or create the server-entry map mutably, preserving an existing nested
+/// `mcp.servers` layout when present.
+fn ensure_servers_map_mut<'a>(
+    scope: Scope,
+    root: &'a mut Map<String, Value>,
+    path: &Path,
+) -> Result<&'a mut Map<String, Value>> {
+    let nested = is_nested_opencode_mcp(scope, root);
+    let key = section_key(scope);
+    let entry = root
+        .entry(key.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let section = entry.as_object_mut().with_context(|| {
+        format!(
+            "Expected \"{}\" to be a JSON object in {}",
+            key,
+            path.display()
+        )
+    })?;
+    if nested {
+        section
+            .get_mut("servers")
+            .and_then(Value::as_object_mut)
+            .with_context(|| {
+                format!(
+                    "Expected \"mcp.servers\" to be a JSON object in {}",
+                    path.display()
+                )
+            })
+    } else {
+        Ok(section)
+    }
+}
+
 /// Return the set of server names currently present in the target scope's JSON file.
 pub fn enabled_server_names(scope: Scope, paths: &Paths) -> Result<BTreeSet<String>> {
     let root = read_json_map(scope.target_path(paths))?;
-    let key = section_key(scope);
     let mut names = BTreeSet::new();
-    if let Some(Value::Object(section)) = root.get(key) {
+    if let Some(section) = servers_map(scope, &root) {
         for name in section.keys() {
             names.insert(name.clone());
         }
@@ -244,9 +314,8 @@ pub fn enabled_server_names(scope: Scope, paths: &Paths) -> Result<BTreeSet<Stri
 /// Return parsed server configs currently present in the target scope's JSON file.
 pub fn read_scope_servers(scope: Scope, paths: &Paths) -> Result<BTreeMap<String, ServerConfig>> {
     let root = read_json_map(scope.target_path(paths))?;
-    let key = section_key(scope);
     let mut servers = BTreeMap::new();
-    if let Some(Value::Object(section)) = root.get(key) {
+    if let Some(section) = servers_map(scope, &root) {
         for (name, val) in section {
             if let Some(cfg) = from_scope_entry(scope, val) {
                 servers.insert(name.clone(), cfg);
@@ -264,17 +333,7 @@ pub fn enable_server(scope: Scope, paths: &Paths, name: &str, cfg: &ServerConfig
         root.insert("$schema".into(), Value::String(OPENCODE_SCHEMA_URL.into()));
     }
 
-    let key = section_key(scope);
-    let entry = root
-        .entry(key.to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let section = entry.as_object_mut().with_context(|| {
-        format!(
-            "Expected \"{}\" to be a JSON object in {}",
-            key,
-            path.display()
-        )
-    })?;
+    let section = ensure_servers_map_mut(scope, &mut root, path)?;
     section.insert(name.to_string(), to_scope_entry(scope, cfg));
     write_json_atomic(path, &root)
 }
@@ -287,8 +346,7 @@ pub fn disable_server(scope: Scope, paths: &Paths, name: &str) -> Result<bool> {
         return Ok(false);
     }
     let mut root = read_json_map(path)?;
-    let key = section_key(scope);
-    let Some(section) = root.get_mut(key).and_then(Value::as_object_mut) else {
+    let Some(section) = servers_map_mut(scope, &mut root) else {
         return Ok(false);
     };
     let removed = section.shift_remove(name).is_some();
@@ -394,10 +452,7 @@ pub fn toggle_group(
 
     let path = scope.target_path(paths);
     let mut root = read_json_map(path)?;
-    let key = section_key(scope);
-    let currently_enabled: BTreeSet<String> = root
-        .get(key)
-        .and_then(Value::as_object)
+    let currently_enabled: BTreeSet<String> = servers_map(scope, &root)
         .map(|s| s.keys().cloned().collect())
         .unwrap_or_default();
 
@@ -405,7 +460,7 @@ pub fn toggle_group(
 
     if all_enabled {
         let mut changed = Vec::new();
-        if let Some(section) = root.get_mut(key).and_then(Value::as_object_mut) {
+        if let Some(section) = servers_map_mut(scope, &mut root) {
             for name in &valid_members {
                 if section.shift_remove(name).is_some() {
                     changed.push(name.clone());
@@ -424,16 +479,7 @@ pub fn toggle_group(
         if matches!(scope, Scope::LocalOpencode | Scope::GlobalOpencode) && root.is_empty() {
             root.insert("$schema".into(), Value::String(OPENCODE_SCHEMA_URL.into()));
         }
-        let entry = root
-            .entry(key.to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        let section = entry.as_object_mut().with_context(|| {
-            format!(
-                "Expected \"{}\" to be a JSON object in {}",
-                key,
-                path.display()
-            )
-        })?;
+        let section = ensure_servers_map_mut(scope, &mut root, path)?;
 
         let mut changed = Vec::new();
         for name in &valid_members {
@@ -649,5 +695,131 @@ mod tests {
             vec![Scope::GlobalOpencode, Scope::GlobalAntigravity]
         );
         assert_eq!(untracked["docs"].1, vec![Scope::LocalOpencode]);
+    }
+
+    #[test]
+    fn nested_opencode_mcp_servers_read_discover_and_toggle_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        fs::create_dir_all(paths.local_opencode_path.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.local_opencode_path,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "astronomer": {
+        "type": "local",
+        "command": ["npx", "-y", "astronomer-mcp"],
+        "environment": { "ASTRONOMER_API_URL": "http://localhost:3004/api/v1" }
+      },
+      "wikidata": {
+        "type": "local",
+        "command": ["npx", "-y", "@itsleonid/wikidata-mcp@1.0.0"],
+        "environment": { "WIKIDATA_SPARQL_URL": "http://localhost:7001/sparql" }
+      }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let catalog = CatalogFile::default();
+        let names = enabled_server_names(Scope::LocalOpencode, &paths).unwrap();
+        assert!(names.contains("astronomer"));
+        assert!(names.contains("wikidata"));
+        assert!(!names.contains("servers"));
+
+        let untracked = discover_untracked(&catalog, &paths).unwrap();
+        assert_eq!(untracked.len(), 2);
+        assert!(untracked.contains_key("astronomer"));
+        assert!(untracked.contains_key("wikidata"));
+        assert!(!untracked.contains_key("servers"));
+
+        // Enable a new server and verify it lands inside mcp.servers
+        enable_server(Scope::LocalOpencode, &paths, "docs", &sample_remote()).unwrap();
+        let root = read_json_map(&paths.local_opencode_path).unwrap();
+        assert!(root["mcp"].get("docs").is_none());
+        assert!(root["mcp"]["servers"]["docs"].is_object());
+
+        // Disable astronomer and verify sibling servers remain in mcp.servers
+        assert!(disable_server(Scope::LocalOpencode, &paths, "astronomer").unwrap());
+        let root = read_json_map(&paths.local_opencode_path).unwrap();
+        assert!(root["mcp"]["servers"].get("astronomer").is_none());
+        assert!(root["mcp"]["servers"].get("wikidata").is_some());
+        assert!(root["mcp"]["servers"].get("docs").is_some());
+    }
+
+    #[test]
+    fn flat_opencode_server_named_servers_not_misclassified() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        fs::create_dir_all(paths.local_opencode_path.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.local_opencode_path,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "type": "local",
+      "command": ["npx", "foo"]
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let names = enabled_server_names(Scope::LocalOpencode, &paths).unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(names.contains("servers"));
+        let servers = read_scope_servers(Scope::LocalOpencode, &paths).unwrap();
+        assert!(servers.contains_key("servers"));
+    }
+
+    #[test]
+    fn nested_opencode_group_toggle_preserves_layout() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        fs::create_dir_all(paths.local_opencode_path.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.local_opencode_path,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "a": { "type": "local", "command": ["npx", "a"] }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut catalog = CatalogFile::default();
+        catalog.servers.insert("a".into(), sample_local());
+        catalog.servers.insert("b".into(), sample_remote());
+
+        let group = GroupConfig {
+            description: "pair".into(),
+            servers: vec!["a".into(), "b".into()],
+        };
+
+        // Partial -> enable missing b under mcp.servers
+        let o1 = toggle_group(Scope::LocalOpencode, &paths, &catalog, &group).unwrap();
+        assert!(o1.enabled);
+        assert_eq!(o1.changed, vec!["b"]);
+        let root = read_json_map(&paths.local_opencode_path).unwrap();
+        assert!(root["mcp"].get("b").is_none());
+        assert!(root["mcp"]["servers"].get("a").is_some());
+        assert!(root["mcp"]["servers"].get("b").is_some());
+
+        // All enabled -> disable a & b under mcp.servers
+        let o2 = toggle_group(Scope::LocalOpencode, &paths, &catalog, &group).unwrap();
+        assert!(!o2.enabled);
+        assert_eq!(o2.changed, vec!["a", "b"]);
+        let root = read_json_map(&paths.local_opencode_path).unwrap();
+        assert!(root["mcp"]["servers"].as_object().unwrap().is_empty());
     }
 }
