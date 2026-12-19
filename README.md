@@ -19,19 +19,55 @@ Managing Model Context Protocol (MCP) servers across multiple AI coding tools us
 | **Safe config edits** | Preserves key order, unrelated keys (`$schema`, `model`, `providers`, `plugins`), flat or nested `mcp.servers` layout, and symlinks via atomic writes |
 | **Discovery & import** | Pull existing untracked MCP servers from target JSON configs straight into your central catalog |
 
-## Quick Start
+## Installation on macOS (Apple Silicon / arm64)
+
+### Quick install one-liner
+
+Downloads the prebuilt `v1.0.0` release binary into `~/.local/bin`:
+
+```bash
+mkdir -p ~/.local/bin && \
+curl -fsSL https://github.com/octopus-harness/mcp-tower/releases/download/v1.0.0/mcp-tower -o ~/.local/bin/mcp-tower && \
+chmod +x ~/.local/bin/mcp-tower
+```
+
+Make sure `~/.local/bin` is in your `$PATH` (add to `~/.zshrc` or `~/.config/fish/config.fish`):
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### macOS Gatekeeper note
+
+The release binary is not notarized, so on first run macOS may kill it with
+`terminated by signal SIGKILL (Forced quit)`. Diagnose with
+`xattr -l ~/.local/bin/mcp-tower`, then apply the fix sequence:
+
+```bash
+xattr -d com.apple.provenance ~/.local/bin/mcp-tower   # macOS 15+: provenance replaces quarantine
+codesign -s - --force ~/.local/bin/mcp-tower           # ad-hoc re-sign; often the step that fixes it
+xattr -d com.apple.quarantine ~/.local/bin/mcp-tower   # pre-Sequoia macOS only
+```
+
+> On macOS 15 (Sequoia) the blocking attribute is `com.apple.provenance` and
+> `com.apple.quarantine` is usually absent — `xattr -d com.apple.quarantine`
+> alone fails with `No such xattr`. Run the full sequence above.
 
 ### Build & Install
 
 Requires a Rust toolchain (`cargo`).
 
 ```bash
-# Install `mcp-tower` onto your PATH
+# Install `mcp-tower` onto your PATH from source
 cargo install --path .
+# or, once published on crates.io:
+cargo install mcp-tower
 
 # Or build a standalone release binary (target/release/mcp-tower)
 cargo build --release
 ```
+
+## Quick Start
 
 ### Launch the TUI
 

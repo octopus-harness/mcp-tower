@@ -1,8 +1,11 @@
 [package]
 name = "mcp-tower"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "TUI and CLI for managing MCP servers across OpenCode and Antigravity"
+license = "MIT"
+repository = "https://github.com/octopus-harness/mcp-tower"
+readme = "README.md"
 
 [[bin]]
 name = "mcp-tower"
